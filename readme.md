@@ -1,32 +1,34 @@
 # RBR Steer Assist for CONTROLLER
 
-Plugin for **Richard Burns Rally** smooth out steering input and car motion, computes an assist adjustment, and writes the result back to the game's steering hook.
+A lightweight steering assist plugin for **Richard Burns Rally (RBR)** made for controller players who want the car to feel alive instead of stiff and robotic.
 
-## How the Assist Works
+## Why Use This Plugin?
 
-1. **Read input & car state**
-   - Captures raw steering value from the active hook.
-   - Reads car motion from the observed `ESI` pointer (such as speed, slip/slide, yaw, and validity flags) when available.
-2. **Compute assist**
-   - Passes the input and motion state into the assist calculation (`ComputeAssistSteer` / assist logic) to produce a target steering output.
-   - Clamps/guards the output so invalid or out-of-range values don't lock steering.
-3. **Write steering back**
-   - Overwrites the hooked steering slot with the final value so the car and steering visuals follow the assist.
-   - Leaves adjacent controller data (like pedals, buttons, and clutch) untouched.
+By default, RBR reads controller input very raw—like a robot directly turning the wheels with no natural weight or self-centering. On a steering wheel, force feedback (FFB) constantly talks back to you and helps the tyres follow the slide. On a controller, you don't get that feel, so the car can feel twitchy, rough, and hard to catch smoothly.
 
-## Hook Modes
+This plugin brings an **FFB-like steering and tyre feel** to a controller:
+- **Feels alive:** Your steering reacts to how the car is actually moving and sliding, not just your thumbstick position.
+- **Smoother slides:** Helps naturally counter-steer and catch slides without fighting your input.
+- **Stays under your control:** It only nudges and shapes the steering—you are still driving the car.
 
-* **Mode 1 (`RBRControls.dll` hook):** Hook the controller steering store directly (`ControllerDetourStub`) while using a read-only observer (`EsiObserverStub`) for car telemetry.
-* **Mode 2 (Fallback `0x004E99E0`):** Hooks the fallback steering path (`FallbackDetourStub`) when Mode 1 isn't used or available.
+## How It Works
 
-## Runtime Modes
+1. **Reads your input and the car's motion**  
+   Takes your raw steering input along with live telemetry from the game (speed, yaw, and slip/slide).
+2. **Calculates a natural nudge**  
+   Computes a counter-steer adjustment based on how the car is sliding, mimicking how real tyres want to self-align.
+3. **Blends and writes it back**  
+   Combines your input with the assist, clamps it safely (`-1.0` to `1.0`), and writes it back to the game's steering hook—leaving your pedals, buttons, and clutch untouched.
 
-* **Bypass:** Passes raw steering straight through.
-* **Passthrough (e.g., 90%):** Scales raw steering without assist (useful for sanity-checking the hook).
-* **Assist:** Blends/applies computed counter-steer and stability assist.
+## Modes
+
+- **Bypass:** Leaves your steering completely untouched.
+- **Passthrough 90%:** Scales your steering to 90% (handy for testing that the hook is working).
+- **Assist:** Enables the live FFB-like slide correction.
 
 ## Building
 
-* **Linux (cross-compile 32-bit MinGW):** Run `build.sh` script (`i686-w64-mingw32-g++`).
-* **Windows:** Run `build.bat` to output `build\rbr_steer_assist.dll`.
-\*Test build uses linux, windows build is untested*
+- **Linux (32-bit MinGW cross-compile):** Run `./build.sh` (`i686-w64-mingw32-g++`).
+- **Windows:** Run `build.bat` to generate `build\rbr_steer_assist.dll`.
+
+\* *Test build uses linux, windows build is untested* *
