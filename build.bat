@@ -1,28 +1,35 @@
 @echo off
-setlocal enabledelayedexpansion
+rem Usage: build.bat [release|debug]
+rem Needs 32-bit MinGW g++ on PATH.
+setlocal
 
-if "%CXX%"=="" set "CXX=g++"
-set "OUT_DIR=build"
+if not defined CXX set "CXX=i686-w64-mingw32-g++"
+set "MODE=%~1"
+if not defined MODE set "MODE=release"
 
-if not exist "%OUT_DIR%" mkdir "%OUT_DIR%"
+if /i "%MODE%"=="release" (
+    set "MODE_FLAGS=-O2 -s"
+) else if /i "%MODE%"=="debug" (
+    set "MODE_FLAGS=-Og -g"
+) else (
+    echo Usage: build.bat [release^|debug]
+    exit /b 1
+)
+
+cd /d "%~dp0"
+if not exist build mkdir build
 
 "%CXX%" ^
-    -std=c++17 ^
-    -O2 ^
-    -Wall -Wextra ^
-    -DWIN32_LEAN_AND_MEAN ^
-    -DNOMINMAX ^
+    -std=c++17 -Wall -Wextra ^
+    %MODE_FLAGS% ^
+    -mstackrealign ^
+    -DWIN32_LEAN_AND_MEAN -DNOMINMAX ^
     -Isrc ^
-    -c src/plugin.cpp ^
-    -o "%OUT_DIR%\plugin.o"
-if errorlevel 1 exit /b 1
-
-"%CXX%" ^
     -shared ^
     -static ^
-    "%OUT_DIR%\plugin.o" ^
-    -o "%OUT_DIR%\rbr_steer_assist.dll" ^
+    src\plugin.cpp ^
+    -o build\rbr_steer_assist.dll ^
     -Wl,--kill-at
-if errorlevel 1 exit /b 1
 
-echo Built %OUT_DIR%\rbr_steer_assist.dll
+if errorlevel 1 exit /b 1
+echo Built build\rbr_steer_assist.dll (%MODE%)

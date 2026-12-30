@@ -17,6 +17,7 @@ static_assert(sizeof(void *) == 4, "RBR plugin must be built as 32-bit");
 // Mode 2 fallback hook (and read-only ESI observer for Mode 1)
 constexpr uint32_t HOOK_ADDR = 0x004E99E0;
 constexpr uint32_t RETURN_ADDR = 0x004E99E5;
+constexpr size_t GAME_PATCH_SIZE = 5;
 
 // Mode 1 controller hook (RBRControls.dll)
 constexpr size_t CONTROLLER_PATCH_SIZE = 8;
@@ -62,9 +63,8 @@ Config g_cfg;
 AssistState g_assistState;
 
 HookMode g_activeHook = HOOK_NONE;
-bool g_esiObserverInstalled = false;
+bool g_gameHookInstalled = false;
 bool g_initialized = false;
-bool g_firstHitLogged = false;
 LONG g_workerStarted = 0;
 bool g_shuttingDown = false;
 
@@ -73,7 +73,8 @@ uint8_t *g_controllerPatchAddr = nullptr;
 uint32_t g_controllerSteerAddr = 0;
 uint32_t g_controllerResumeAddr = 0;
 
-uint8_t g_fallbackOrigBytes[5] = {0};
+uint8_t g_gameOrigBytes[GAME_PATCH_SIZE] = {0};
+uint32_t g_carEsi = 0;
 uint32_t g_lastCarEsi = 0;
 
 HANDLE g_logFile = INVALID_HANDLE_VALUE;
@@ -96,17 +97,21 @@ void LogLine(const char *fmt, ...) {
   if (len <= 0)
     return;
 
+  // vsnprintf returns the untruncated length; never write past buf.
+  if (len >= static_cast<int>(sizeof(buf)))
+    len = sizeof(buf) - 1;
+
   DWORD written = 0;
   WriteFile(g_logFile, buf, static_cast<DWORD>(len), &written, nullptr);
   FlushFileBuffers(g_logFile);
 }
 
-std::string GetDllDirectory() {
+std::string GetPluginDirectory() { //renamed prevent clashs with windows api
   char path[MAX_PATH] = {0};
   HMODULE mod = nullptr;
   if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
                              GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                         reinterpret_cast<LPCSTR>(&GetDllDirectory), &mod)) {
+                         reinterpret_cast<LPCSTR>(&GetPluginDirectory), &mod)) {
     GetModuleFileNameA(mod, path, MAX_PATH);
     char *slash = strrchr(path, '\\');
     if (slash)
@@ -141,7 +146,7 @@ float ReadFloatIni(const char *sec, const char *key, float defVal,
 
 void LoadConfig() {
   if (g_iniPath.empty())
-    g_iniPath = GetDllDirectory() + "steer_assist.ini";
+    g_iniPath = GetPluginDirectory() + "steer_assist.ini";
 
   const char *ini = g_iniPath.c_str();
   int mode = GetPrivateProfileIntA("mode", "mode", 0, ini);
@@ -155,20 +160,24 @@ void LoadConfig() {
   g_cfg.minAssistSpeedMs = clampf(ReadFloatIni("vehicle", "min_assist_speed_ms", 2.0f, ini), 0.0f, 20.0f);
   g_cfg.logIntervalSec = clampf(ReadFloatIni("debug", "log_interval_sec", 0.50f, ini), 0.10f, 10.0f);
 
-  g_cfg.assistSettings.deadzone = ReadFloatIni("assist", "deadzone", 1.0f, ini);
-  g_cfg.assistSettings.steeringGamma = ReadFloatIni("assist", "steering_gamma", 65.0f, ini);
-  g_cfg.assistSettings.raceNormalRate = ReadFloatIni("assist", "race_normal_rate", 20.0f, ini);
-  g_cfg.assistSettings.raceReturnRate = ReadFloatIni("assist", "race_return_rate", 15.0f, ini);
-  g_cfg.assistSettings.raceSpeedSensitivity = ReadFloatIni("assist", "race_speed_sensitivity", 50.0f, ini);
-  g_cfg.assistSettings.raceCountersteerGain = ReadFloatIni("assist", "race_countersteer_gain", 50.0f, ini);
-  g_cfg.assistSettings.raceCountersteerMax = ReadFloatIni("assist", "race_countersteer_max", 30.0f, ini);
-  g_cfg.assistSettings.raceSlideInputReduction = ReadFloatIni("assist", "race_slide_input_reduction", 0.0f, ini);
-  g_cfg.assistSettings.driftNormalRate = ReadFloatIni("assist", "drift_normal_rate", 10.0f, ini);
-  g_cfg.assistSettings.driftReturnRate = ReadFloatIni("assist", "drift_return_rate", 15.0f, ini);
-  g_cfg.assistSettings.driftSpeedSensitivity = ReadFloatIni("assist", "drift_speed_sensitivity", 10.0f, ini);
-  g_cfg.assistSettings.driftCountersteerGain = ReadFloatIni("assist", "drift_countersteer_gain", 50.0f, ini);
-  g_cfg.assistSettings.driftCountersteerMax = ReadFloatIni("assist", "drift_countersteer_max", 60.0f, ini);
-  g_cfg.assistSettings.driftSlideInputReduction = ReadFloatIni("assist", "drift_slide_input_reduction", 50.0f, ini);
+  AssistSettings &s = g_cfg.assistSettings;
+  const auto assist = [ini](const char *key, float defVal) {
+    return ReadFloatIni("assist", key, defVal, ini);
+  };
+  s.deadzone = assist("deadzone", 1.0f);
+  s.steeringGamma = assist("steering_gamma", 65.0f);
+  s.raceNormalRate = assist("race_normal_rate", 20.0f);
+  s.raceReturnRate = assist("race_return_rate", 15.0f);
+  s.raceSpeedSensitivity = assist("race_speed_sensitivity", 50.0f);
+  s.raceCountersteerGain = assist("race_countersteer_gain", 50.0f);
+  s.raceCountersteerMax = assist("race_countersteer_max", 30.0f);
+  s.raceSlideInputReduction = assist("race_slide_input_reduction", 0.0f);
+  s.driftNormalRate = assist("drift_normal_rate", 10.0f);
+  s.driftReturnRate = assist("drift_return_rate", 15.0f);
+  s.driftSpeedSensitivity = assist("drift_speed_sensitivity", 10.0f);
+  s.driftCountersteerGain = assist("drift_countersteer_gain", 50.0f);
+  s.driftCountersteerMax = assist("drift_countersteer_max", 60.0f);
+  s.driftSlideInputReduction = assist("drift_slide_input_reduction", 50.0f);
 
   WIN32_FILE_ATTRIBUTE_DATA fad{};
   if (GetFileAttributesExA(ini, GetFileExInfoStandard, &fad))
@@ -188,13 +197,15 @@ void MaybeReloadConfig() {
   }
 }
 
-bool SafeReadFloat(uint32_t addr, float &out) {
-  if (addr == 0)
-    return false;
+bool IsReadable(uintptr_t addr) {
   MEMORY_BASIC_INFORMATION mbi{};
-  if (VirtualQuery(reinterpret_cast<LPCVOID>(addr), &mbi, sizeof(mbi)) != sizeof(mbi))
-    return false;
-  if (mbi.State != MEM_COMMIT || (mbi.Protect & PAGE_GUARD) || (mbi.Protect & PAGE_NOACCESS))
+  return addr != 0 &&
+         VirtualQuery(reinterpret_cast<LPCVOID>(addr), &mbi, sizeof(mbi)) == sizeof(mbi) &&
+         mbi.State == MEM_COMMIT && !(mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS));
+}
+
+bool SafeReadFloat(uint32_t addr, float &out) {
+  if (!IsReadable(addr))
     return false;
   float val = *reinterpret_cast<const volatile float *>(addr);
   if (!std::isfinite(val))
@@ -224,12 +235,9 @@ void LogByteWindow(const char *tag, uintptr_t addr, size_t radius) {
   for (int offset = -static_cast<int>(radius); offset <= static_cast<int>(radius); ++offset) {
     uintptr_t cur = static_cast<uintptr_t>(static_cast<intptr_t>(addr) + offset);
     uint8_t byte = 0;
-    MEMORY_BASIC_INFORMATION mbi{};
-    bool ok = VirtualQuery(reinterpret_cast<LPCVOID>(cur), &mbi, sizeof(mbi)) == sizeof(mbi) &&
-              mbi.State == MEM_COMMIT && !(mbi.Protect & PAGE_GUARD);
+    bool ok = IsReadable(cur);
     if (ok)
       byte = *reinterpret_cast<const volatile uint8_t *>(cur);
-
     int n = 0;
     if (offset == 0) {
       n = snprintf(hex + pos, sizeof(hex) - pos, ok ? "[%02X] " : "[??] ", byte);
@@ -362,13 +370,9 @@ void PollHotkey() {
 float ComputeDeltaSeconds() {
   LARGE_INTEGER now;
   QueryPerformanceCounter(&now);
-  if (g_qpcFreq.QuadPart == 0) {
-    QueryPerformanceFrequency(&g_qpcFreq);
-    g_lastTick = now;
-    return 1.0f / 60.0f;
-  }
-  double dt = static_cast<double>(now.QuadPart - g_lastTick.QuadPart) /
-              static_cast<double>(g_qpcFreq.QuadPart);
+  // g_qpcFreq and g_lastTick are set in InitPlugin before any hook exists.
+  const double dt = static_cast<double>(now.QuadPart - g_lastTick.QuadPart) /
+                    static_cast<double>(g_qpcFreq.QuadPart);
   g_lastTick = now;
   return clampf(static_cast<float>(dt), 0.001f, 0.05f);
 }
@@ -393,7 +397,7 @@ float ComputeAssistSteer(uint32_t esi, float rawInput) {
   if (esi != 0) {
     if (g_activeHook == HOOK_CONTROLLER)
       inputValid = true;
-    if(g_activeHook == HOOK_FALLBACK) {
+    if (g_activeHook == HOOK_FALLBACK) {
       float drv = 0.0f;
       if (SafeReadFloat(esi + OFF_DRIVER_STEER, drv) && fabsf(drv) <= 1.25f) {
         rawDriverInput = drv;
@@ -441,14 +445,14 @@ float ComputeAssistSteer(uint32_t esi, float rawInput) {
     slideFactor = getAssistSlideFactor(tel, axle);
   }
 
-  if (g_cfg.mode == MODE_PASSTHROUGH_90) {
+  if (g_cfg.mode != MODE_ASSIST)
     g_assistState = {};
+
+  if (g_cfg.mode == MODE_PASSTHROUGH_90) {
     outSteer = clampf(rawInput * 0.90f, -1.0f, 1.0f);
   } else if (g_cfg.mode == MODE_ASSIST && motionValid) {
     assistTarget = updateAssist(tel, g_cfg.assistSettings, g_cfg.profile, g_assistState, dt, 1.0f);
     outSteer = clampf(assistTarget, -1.0f, 1.0f);
-  } else if (g_cfg.mode == MODE_BYPASS) {
-    g_assistState = {};
   }
 
   g_reloadAccum += dt;
@@ -486,175 +490,168 @@ float ComputeAssistSteer(uint32_t esi, float rawInput) {
   return outSteer;
 }
 
-extern "C" void RecordCarEsi(uint32_t esi) {
+void RecordCarEsi(uint32_t esi) {
   if (esi != 0)
-    g_lastCarEsi = esi;
+    g_carEsi = esi;
 }
 
-extern "C" __attribute__((fastcall))
-float ProcessFallbackHook(uint32_t edi, uint32_t esi, float rawSteer) {
+// Called from FallbackDetourStub.
+extern "C" float ProcessFallbackHook(uint32_t edi, uint32_t esi, float rawSteer) {
   RecordCarEsi(esi);
-  if (!g_firstHitLogged) {
-    g_firstHitLogged = true;
+  if (g_lastCarEsi != g_carEsi) {
+    g_lastCarEsi = g_carEsi;
     LogLine("[hit] fallback hook edi=%08X esi=%08X raw=%.4f\r\n", edi, esi, rawSteer);
   }
   return ComputeAssistSteer(esi, rawSteer);
 }
 
+// Called from ControllerDetourStub.
 extern "C" float ProcessControllerHook(float currentSteer) {
-  if (!g_firstHitLogged) {
-    g_firstHitLogged = true;
-    LogLine("[hit] controller hook raw=%.4f esi=%08X\r\n", currentSteer, g_lastCarEsi);
+  if (g_lastCarEsi != g_carEsi) {
+    g_lastCarEsi = g_carEsi;
+    LogLine("[hit] controller hook raw=%.4f esi=%08X\r\n", currentSteer, g_carEsi);
   }
   if (!std::isfinite(currentSteer))
     currentSteer = 0.0f;
 
-  if (g_cfg.mode == MODE_BYPASS) {
-    g_assistState = {};
-    return currentSteer;
-  }
-  if (g_cfg.mode == MODE_PASSTHROUGH_90) {
-    g_assistState = {};
-    return clampf(currentSteer * 0.90f, -1.0f, 1.0f);
-  }
-  return ComputeAssistSteer(g_lastCarEsi, currentSteer);
+  // Always run this, so the hotkey and ini reload work in every mode.
+  const float outSteer = ComputeAssistSteer(g_carEsi, currentSteer);
+  return g_cfg.mode == MODE_BYPASS ? currentSteer : outSteer;
 }
 
 // Read-only observer at HOOK_ADDR: records ESI without modifying steering.
 __attribute__((naked)) void EsiObserverStub() {
   __asm__ volatile(
       ".intel_syntax noprefix\n"
+      // No C++ call here, so no register other than flags is touched.
       "pushfd\n"
-      "pushad\n"
-      "push    esi\n"
-      "call    %P0\n"
-      "add     esp, 4\n"
-      "popad\n"
+      "test    esi, esi\n"
+      "jz      1f\n"
+      "mov     dword ptr [%c0], esi\n"     // g_carEsi = esi
+      "1:\n"
       "popfd\n"
+      // Replay the 5-byte instruction we overwrote.
       "movss   dword ptr [edi + 0x0C], xmm0\n"
-      "mov     eax, %c1\n"
-      "jmp     eax\n"
+      // push + ret returns to the game without using a register.
+      "push    %c1\n"
+      "ret\n"
       ".att_syntax prefix\n"
       :
-      : "i"(RecordCarEsi), "i"(RETURN_ADDR)
+      : "i"(&g_carEsi), "i"(RETURN_ADDR)
       : "memory");
 }
 
+// Fallback hook at HOOK_ADDR: xmm0 holds the steering about to be stored.
 __attribute__((naked)) void FallbackDetourStub() {
   __asm__ volatile(
       ".intel_syntax noprefix\n"
+      // Save flags and integer registers; ebp remembers the game's stack.
       "pushfd\n"
       "pushad\n"
       "mov     ebp, esp\n"
+      // 16-byte aligned frame: 16 bytes of arguments + 512 bytes for fxsave.
       "and     esp, -16\n"
-      "sub     esp, 16\n"
-      "movss   dword ptr [esp], xmm0\n"
-      "mov     ecx, edi\n"
-      "mov     edx, esi\n"
+      "sub     esp, 0x210\n"
+      // Save all x87/MMX/XMM state, which the C++ code may clobber.
+      "fxsave  [esp + 0x10]\n"
+      // ProcessFallbackHook(edi, esi, xmm0)
+      "mov     dword ptr [esp], edi\n"
+      "mov     dword ptr [esp + 4], esi\n"
+      "movss   dword ptr [esp + 8], xmm0\n"
+      // The C++ ABI expects a clear direction flag and an empty x87 stack.
+      "cld\n"
+      "emms\n"
       "call    %P0\n"
-      "fstp    dword ptr [esp + 4]\n"
-      "movss   xmm0, dword ptr [esp + 4]\n"
+      // The float result is in st(0). Restore state, then put it in xmm0.
+      "fstp    dword ptr [esp]\n"
+      "fxrstor [esp + 0x10]\n"
+      "movss   xmm0, dword ptr [esp]\n"
       "mov     esp, ebp\n"
       "popad\n"
       "popfd\n"
+      // Replay the overwritten store with the new value, then return.
       "movss   dword ptr [edi + 0x0C], xmm0\n"
-      "mov     eax, %c1\n"
-      "jmp     eax\n"
+      "push    %c1\n"
+      "ret\n"
       ".att_syntax prefix\n"
       :
       : "i"(ProcessFallbackHook), "i"(RETURN_ADDR)
       : "memory");
 }
 
+// Controller hook in RBRControls.dll: xmm6 holds the steering about to be stored.
 __attribute__((naked)) void ControllerDetourStub() {
   __asm__ volatile(
       ".intel_syntax noprefix\n"
+      // Save flags and integer registers; ebp remembers the game's stack.
       "pushfd\n"
       "pushad\n"
       "mov     ebp, esp\n"
+      // 16-byte aligned frame: 16 bytes of arguments + 512 bytes for fxsave.
       "and     esp, -16\n"
-      "sub     esp, 0x90\n"
-      "movdqu  [esp + 0x00], xmm0\n"
-      "movdqu  [esp + 0x10], xmm1\n"
-      "movdqu  [esp + 0x20], xmm2\n"
-      "movdqu  [esp + 0x30], xmm3\n"
-      "movdqu  [esp + 0x40], xmm4\n"
-      "movdqu  [esp + 0x50], xmm5\n"
-      "movdqu  [esp + 0x60], xmm6\n"
-      "movdqu  [esp + 0x70], xmm7\n"
-      "sub     esp, 16\n"
+      "sub     esp, 0x210\n"
+      // Save all x87/MMX/XMM state, which the C++ code may clobber.
+      "fxsave  [esp + 0x10]\n"
+      // ProcessControllerHook(xmm6)
       "movss   dword ptr [esp], xmm6\n"
+      // The C++ ABI expects a clear direction flag and an empty x87 stack.
+      "cld\n"
+      "emms\n"
       "call    %P0\n"
-      "add     esp, 16\n"
-      "fstp    dword ptr [esp + 0x80]\n"
-      "movdqu  xmm0, [esp + 0x00]\n"
-      "movdqu  xmm1, [esp + 0x10]\n"
-      "movdqu  xmm2, [esp + 0x20]\n"
-      "movdqu  xmm3, [esp + 0x30]\n"
-      "movdqu  xmm4, [esp + 0x40]\n"
-      "movdqu  xmm5, [esp + 0x50]\n"
-      "movss   xmm6, [esp + 0x80]\n"
-      "movdqu  xmm7, [esp + 0x70]\n"
+      // The float result is in st(0). Restore state, then put it in xmm6.
+      "fstp    dword ptr [esp]\n"
+      "fxrstor [esp + 0x10]\n"
+      "movss   xmm6, dword ptr [esp]\n"
       "mov     esp, ebp\n"
       "popad\n"
       "popfd\n"
-      "push    eax\n"
-      "mov     eax, [%c1]\n"
-      "test    eax, eax\n"
-      "jz      1f\n"
-      "movss   dword ptr [eax], xmm6\n"
+      // Replay the overwritten store. jecxz null-checks without changing
+      // flags, which the game may still need after this point.
+      "push    ecx\n"
+      "mov     ecx, dword ptr [%c1]\n"
+      "jecxz   1f\n"
+      "movss   dword ptr [ecx], xmm6\n"
       "1:\n"
-      "mov     eax, [%c2]\n"
-      "xchg    eax, [esp]\n"
-      "ret\n"
+      "pop     ecx\n"
+      // Continue right after the 8-byte patch.
+      "jmp     dword ptr [%c2]\n"
       ".att_syntax prefix\n"
       :
       : "i"(ProcessControllerHook), "i"(&g_controllerSteerAddr), "i"(&g_controllerResumeAddr)
       : "memory");
 }
 
+// Overwrites code with "jmp detour" (5 bytes) and fills the rest with NOPs.
+// patchSize must be >= 5 and end on an instruction boundary.
 bool WriteJump(uint8_t *addr, uintptr_t detourAddr, size_t patchSize, uint8_t *savedOrig) {
   DWORD oldProtect = 0;
   if (!VirtualProtect(addr, patchSize, PAGE_EXECUTE_READWRITE, &oldProtect))
     return false;
 
   memcpy(savedOrig, addr, patchSize);
-  intptr_t rel = static_cast<intptr_t>(detourAddr) -
-                 (reinterpret_cast<intptr_t>(addr) + 5);
-  if (rel < -2147483647 - 1 || rel > 2147483647) {
-    VirtualProtect(addr, patchSize, oldProtect, &oldProtect);
-    return false;
-  }
 
+  // rel32 wraps around in a 32-bit process, so any target is reachable.
+  const uint32_t rel = static_cast<uint32_t>(detourAddr - (reinterpret_cast<uintptr_t>(addr) + 5));
   addr[0] = 0xE9;
-  *reinterpret_cast<int32_t *>(addr + 1) = static_cast<int32_t>(rel);
-  for (size_t i = 5; i < patchSize; ++i)
-    addr[i] = 0x90;
+  memcpy(addr + 1, &rel, sizeof(rel));
+  memset(addr + 5, 0x90, patchSize - 5);
 
   VirtualProtect(addr, patchSize, oldProtect, &oldProtect);
   FlushInstructionCache(GetCurrentProcess(), addr, patchSize);
   return true;
 }
 
-bool CheckFallbackSignature(uint8_t *target) {
-  static const uint8_t expected[5] = {0xF3, 0x0F, 0x11, 0x47, 0x0C};
+// Patches HOOK_ADDR with either the ESI observer or the fallback stub.
+bool InstallGameHook(void (*stub)()) {
+  static const uint8_t expected[GAME_PATCH_SIZE] = {0xF3, 0x0F, 0x11, 0x47, 0x0C};
+  uint8_t *target = reinterpret_cast<uint8_t *>(HOOK_ADDR);
   if (memcmp(target, expected, sizeof(expected)) != 0) {
     LogLine("[hook] fallback signature mismatch at %08X\r\n", HOOK_ADDR);
     return false;
   }
-  return true;
-}
-
-bool InstallEsiObserver() {
-  if (g_esiObserverInstalled)
-    return true;
-  uint8_t *target = reinterpret_cast<uint8_t *>(HOOK_ADDR);
-  if (!CheckFallbackSignature(target))
+  if (!WriteJump(target, reinterpret_cast<uintptr_t>(stub), GAME_PATCH_SIZE, g_gameOrigBytes))
     return false;
-  if (!WriteJump(target, reinterpret_cast<uintptr_t>(&EsiObserverStub), 5, g_fallbackOrigBytes))
-    return false;
-  g_esiObserverInstalled = true;
-  LogLine("[init] ESI observer installed at 0x%08X (read-only)\r\n", HOOK_ADDR);
+  g_gameHookInstalled = true;
   return true;
 }
 
@@ -664,7 +661,7 @@ bool InstallControllerHook() {
   if (!FindControllerSteerHook(instr, dest))
     return false;
 
-  g_controllerPatchAddr = instr;
+  // The stub reads these, so set them before patching.
   g_controllerSteerAddr = dest;
   g_controllerResumeAddr = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(instr) + CONTROLLER_PATCH_SIZE);
 
@@ -672,17 +669,16 @@ bool InstallControllerHook() {
                  CONTROLLER_PATCH_SIZE, g_controllerOrigBytes))
     return false;
 
+  g_controllerPatchAddr = instr;
   g_activeHook = HOOK_CONTROLLER;
-  InstallEsiObserver(); // Best-effort; controller hook still runs if ESI isn't captured yet.
+  if (InstallGameHook(&EsiObserverStub)) // Best-effort; controller hook still runs if ESI isn't captured yet.
+    LogLine("[init] ESI observer installed at 0x%08X (read-only)\r\n", HOOK_ADDR);
   LogLine("[init] active hook: MODE 1 (controller signature)\r\n");
   return true;
 }
 
 bool InstallFallbackHook() {
-  uint8_t *target = reinterpret_cast<uint8_t *>(HOOK_ADDR);
-  if (!CheckFallbackSignature(target))
-    return false;
-  if (!WriteJump(target, reinterpret_cast<uintptr_t>(&FallbackDetourStub), 5, g_fallbackOrigBytes))
+  if (!InstallGameHook(&FallbackDetourStub))
     return false;
 
   g_activeHook = HOOK_FALLBACK;
@@ -700,13 +696,13 @@ void RestoreBytes(uint8_t *addr, const uint8_t *orig, size_t size) {
 }
 
 void RemoveHook() {
-  if (g_activeHook == HOOK_CONTROLLER && g_controllerPatchAddr != nullptr) {
+  if (g_controllerPatchAddr != nullptr) {
     RestoreBytes(g_controllerPatchAddr, g_controllerOrigBytes, CONTROLLER_PATCH_SIZE);
     g_controllerPatchAddr = nullptr;
   }
-  if (g_esiObserverInstalled || g_activeHook == HOOK_FALLBACK) {
-    RestoreBytes(reinterpret_cast<uint8_t *>(HOOK_ADDR), g_fallbackOrigBytes, 5);
-    g_esiObserverInstalled = false;
+  if (g_gameHookInstalled) {
+    RestoreBytes(reinterpret_cast<uint8_t *>(HOOK_ADDR), g_gameOrigBytes, GAME_PATCH_SIZE);
+    g_gameHookInstalled = false;
   }
   g_activeHook = HOOK_NONE;
 }
@@ -716,7 +712,7 @@ void InitPlugin() {
     return;
   g_initialized = true;
 
-  std::string logPath = GetDllDirectory() + "steer_assist.log";
+  std::string logPath = GetPluginDirectory() + "steer_assist.log";
   g_logFile = CreateFileA(logPath.c_str(), GENERIC_WRITE,
                           FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
                           CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
